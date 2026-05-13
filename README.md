@@ -1,4 +1,5 @@
 # Clawd-on-Desk（macOS 适配版 + Claude 回复气泡版）
+参考博主：rullerzhou-afk/clawd-on-desk
 Clawd on Desk （macOS 适配版 + Claude 回复气泡版）
 <p align="center">
   <img src="assets/tray-icon.png" width="128" alt="Clawd">
