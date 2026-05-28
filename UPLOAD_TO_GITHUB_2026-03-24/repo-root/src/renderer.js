@@ -344,3 +344,22 @@ document.addEventListener("contextmenu", (e) => {
   e.preventDefault();
   window.electronAPI.showContextMenu();
 });
+
+// --- Quota badge overlay ---
+const badgeContainer = document.getElementById("quota-badges");
+
+window.electronAPI.onQuotaBadges((badges) => {
+  if (!badges || badges.length === 0) {
+    badgeContainer.classList.remove("visible");
+    badgeContainer.innerHTML = "";
+    return;
+  }
+  badgeContainer.innerHTML = badges.map(b => {
+    const label = b.label ? `${b.name} ${b.label}` : b.name;
+    return `<div class="q-badge">
+      <span class="q-dot" style="background:${b.color}"></span>
+      <span class="q-pct" style="color:${b.color}">${b.pct}%</span>
+    </div>`;
+  }).join("");
+  badgeContainer.classList.add("visible");
+});
