@@ -15,4 +15,5 @@ contextBridge.exposeInMainWorld("electronAPI", {
   dragEnd: () => ipcRenderer.send("drag-end"),
   focusTerminal: () => ipcRenderer.send("focus-terminal"),
   showSessionMenu: () => ipcRenderer.send("show-session-menu"),
+  onQuotaBadges: (callback) => ipcRenderer.on("quota-badges", (_, badges) => callback(badges)),
 });

@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-user-select: none; user-select: none; }
+  html, body { background: transparent; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Rounded", system-ui, sans-serif; }
+  .card {
+    background: rgba(28, 28, 32, 0.92);
+    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    border-radius: 14px;
+    border: 1px solid rgba(255,255,255,0.08);
+    padding: 14px;
+    color: #f2f2f2;
+    min-width: 260px;
+    max-width: 300px;
+  }
+  .tabs {
+    display: flex; gap: 0; margin-bottom: 12px;
+    background: rgba(255,255,255,0.06); border-radius: 8px; padding: 2px;
+  }
+  .tab {
+    flex: 1; text-align: center; font-size: 11px; font-weight: 600;
+    padding: 5px 0; border-radius: 6px; cursor: pointer;
+    color: rgba(255,255,255,0.5); transition: all 0.15s;
+  }
+  .tab.active { background: rgba(255,255,255,0.12); color: #f2f2f2; }
+
+  .pet-name { font-size: 14px; font-weight: 700; margin-bottom: 4px; }
+  .mood { font-size: 11px; color: rgba(255,255,255,0.6); margin-bottom: 6px; }
+  .energy-label { font-size: 11px; font-weight: 600; margin-bottom: 4px; }
+  .energy-track { height: 4px; background: rgba(255,255,255,0.1); border-radius: 2px; margin-bottom: 8px; }
+  .energy-fill { height: 100%; border-radius: 2px; transition: width 0.4s ease; }
+  .achievement { font-size: 11px; color: rgba(255,255,255,0.5); margin-bottom: 10px; }
+
+  .focus-header { font-size: 11px; font-weight: 700; margin-bottom: 6px; color: #f2f2f2; }
+  .agent-row { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .agent-name { font-size: 13px; font-weight: 700; flex: 1; }
+  .agent-state { font-size: 10px; font-weight: 600; }
+  .agent-summary { font-size: 11px; color: rgba(255,255,255,0.55); margin-left: 16px; margin-bottom: 6px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .service-header { display: flex; align-items: center; margin-bottom: 6px; }
+  .service-name { font-size: 12px; font-weight: 700; flex: 1; }
+  .service-status { font-size: 10px; font-weight: 600; }
+  .tier-row { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; margin-left: 10px; }
+  .tier-label { font-size: 10px; color: rgba(255,255,255,0.6); width: 36px; }
+  .tier-track { flex: 1; height: 4px; background: rgba(255,255,255,0.1); border-radius: 2px; }
+  .tier-fill { height: 100%; border-radius: 2px; }
+  .tier-pct { font-size: 10px; font-weight: 700; width: 32px; text-align: right; }
+  .tier-cd { font-size: 10px; color: rgba(255,255,255,0.5); width: 38px; text-align: right; }
+  .spacer { height: 10px; }
+  .note { font-size: 10px; color: rgba(255,255,255,0.4); margin-left: 10px; }
+
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="card" id="card">
+  <div class="tabs">
+    <div class="tab active" data-tab="status">Status</div>
+    <div class="tab" data-tab="quota">Quota</div>
+  </div>
+
+  <!-- Status tab -->
+  <div id="status-tab">
+    <div class="pet-name">Clawd</div>
+    <div class="mood" id="mood">🐱 Relaxed</div>
+    <div class="energy-label" id="energy-label">Energy: 100%</div>
+    <div class="energy-track"><div class="energy-fill" id="energy-fill" style="width:100%;background:#44cc44"></div></div>
+    <div class="achievement" id="achievement">🏆 Tasks completed: 0</div>
+    <div id="focus-section" class="hidden">
+      <div class="focus-header">🔥 Current Focus</div>
+      <div id="focus-content"></div>
+    </div>
+  </div>
+
+  <!-- Quota tab -->
+  <div id="quota-tab" class="hidden">
+    <div id="quota-content"></div>
+  </div>
+</div>
+
+<script>
+  const tabs = document.querySelectorAll(".tab");
+  const statusTab = document.getElementById("status-tab");
+  const quotaTab = document.getElementById("quota-tab");
+
+  tabs.forEach(tab => {
+    tab.addEventListener("click", () => {
+      tabs.forEach(t => t.classList.remove("active"));
+      tab.classList.add("active");
+      const name = tab.dataset.tab;
+      statusTab.classList.toggle("hidden", name !== "status");
+      quotaTab.classList.toggle("hidden", name !== "quota");
+    });
+  });
+
+  window.hovercardAPI.onUpdate((data) => {
+    // Status tab
+    document.getElementById("mood").textContent = data.mood || "😊 Relaxed";
+    document.getElementById("energy-label").textContent = `Energy: ${data.energy || 100}%`;
+    const fill = document.getElementById("energy-fill");
+    fill.style.width = `${data.energy || 100}%`;
+    fill.style.background = data.energyColor || "#44cc44";
+    document.getElementById("achievement").textContent = `🏆 Tasks completed: ${data.completed || 0}`;
+
+    // Focus section
+    const focusSection = document.getElementById("focus-section");
+    const focusContent = document.getElementById("focus-content");
+    if (data.activeAgents && data.activeAgents.length > 0) {
+      focusSection.classList.remove("hidden");
+      focusContent.innerHTML = data.activeAgents.map(a => `
+        <div class="agent-row">
+          <div class="dot" style="background:${a.color}"></div>
+          <div class="agent-name">${a.name}</div>
+          <div class="agent-state" style="color:${a.color}">${a.stateText}</div>
+        </div>
+        <div class="agent-summary">${a.summary || ""}</div>
+      `).join("");
+    } else {
+      focusSection.classList.add("hidden");
+    }
+
+    // Quota tab
+    const quotaContent = document.getElementById("quota-tab");
+    if (data.quotaHTML) {
+      quotaContent.innerHTML = data.quotaHTML;
+    }
+
+    // Resize window to fit content
+    requestAnimationFrame(() => {
+      const h = document.getElementById("card").offsetHeight;
+      window.hovercardAPI.resize(h);
+    });
+  });
+</script>
+</body></html>

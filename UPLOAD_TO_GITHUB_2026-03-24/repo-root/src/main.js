@@ -3,6 +3,7 @@ const http = require("http");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
+const quota = require("./quota");
 
 const isMac = process.platform === "darwin";
 const CLAWD_PORT = 23334;
@@ -328,6 +329,25 @@ let speechCurrentSessionId = null;
 let speechCurrentText = "";
 const speechTrackers = new Map(); // sessionId → { transcriptPath, watcher, resolveTimer, refreshTimer, resolveAttempts, lastText }
 
+// ── Quota monitoring ──
+let claudeQuota = null;   // { status, tiers?, plan?, note? }
+let codexQuota = null;
+let antigravityQuota = null;
+let quotaTimerClaude = null;
+let quotaTimerCodex = null;
+let quotaTimerAntigravity = null;
+const QUOTA_INTERVAL_CLAUDE = 30000;      // 30s
+const QUOTA_INTERVAL_CODEX = 60000;       // 60s
+const QUOTA_INTERVAL_ANTIGRAVITY = 60000; // 60s
+
+// ── Hovercard ──
+let hovercardWin = null;
+let hovercardVisible = false;
+let hovercardShowTimer = null;
+let hovercardHideTimer = null;
+const HOVERCARD_SHOW_DELAY = 400;  // ms — hover dwell before showing
+const HOVERCARD_HIDE_DELAY = 300;  // ms — grace period after mouse leaves
+
 function setState(newState, svgOverride) {
   if (doNotDisturb) return;
 
@@ -504,6 +524,8 @@ function startMainTick() {
         mouseOverPet = over;
         win.setIgnoreMouseEvents(!over);
       }
+      // Check hovercard every tick (cursor might be over the card, not the pet)
+      handleHovercardHover(over, cursor);
     }
 
     // ── Mini mode peek hover ──
@@ -2134,6 +2156,292 @@ function showPetContextMenu() {
   popupMenuAt(contextMenu);
 }
 
+// ── Quota polling ──
+
+async function pollClaudeQuota() {
+  try { claudeQuota = await quota.fetchClaudeQuota(); } catch { claudeQuota = { status: "error" }; }
+  pushBadges();
+  pushHovercardData();
+}
+async function pollCodexQuota() {
+  try { codexQuota = await quota.fetchCodexQuota(); } catch { codexQuota = { status: "error" }; }
+  pushBadges();
+  pushHovercardData();
+}
+async function pollAntigravityQuota() {
+  try { antigravityQuota = await quota.fetchAntigravityQuota(); } catch { antigravityQuota = { status: "error" }; }
+  pushBadges();
+  pushHovercardData();
+}
+
+function startQuotaPolling() {
+  pollClaudeQuota();
+  pollCodexQuota();
+  pollAntigravityQuota();
+  quotaTimerClaude = setInterval(pollClaudeQuota, QUOTA_INTERVAL_CLAUDE);
+  quotaTimerCodex = setInterval(pollCodexQuota, QUOTA_INTERVAL_CODEX);
+  quotaTimerAntigravity = setInterval(pollAntigravityQuota, QUOTA_INTERVAL_ANTIGRAVITY);
+}
+
+function stopQuotaPolling() {
+  if (quotaTimerClaude) { clearInterval(quotaTimerClaude); quotaTimerClaude = null; }
+  if (quotaTimerCodex) { clearInterval(quotaTimerCodex); quotaTimerCodex = null; }
+  if (quotaTimerAntigravity) { clearInterval(quotaTimerAntigravity); quotaTimerAntigravity = null; }
+}
+
+// Normalize utilization: some sources return 0-1, others 0-100
+function normPct(util) {
+  if (util == null) return 0;
+  // If > 1, it's already a percentage (e.g. 39 means 39%)
+  const pct = util > 1 ? util : util * 100;
+  return Math.max(0, Math.min(100, Math.round(pct)));
+}
+
+function buildBadges() {
+  const badges = [];
+  const addTier = (name, q) => {
+    if (!q || q.status !== "ok" || !q.tiers) return;
+    // Show first tier (usually 5h)
+    const t = q.tiers[0];
+    if (!t) return;
+    const pct = normPct(t.utilization);
+    badges.push({ name, label: t.label, pct, color: quota.barColor(pct) });
+  };
+  addTier("Claude", claudeQuota);
+  addTier("Codex", codexQuota);
+  // Antigravity has model-based quota, not tier-based
+  if (antigravityQuota && antigravityQuota.status === "ok" && antigravityQuota.quota) {
+    const models = antigravityQuota.quota.models || [];
+    if (models.length > 0) {
+      // Use first model's remaining fraction
+      const m = models[0];
+      const pct = Math.round((1 - (m.remaining ?? 1)) * 100);
+      badges.push({ name: m.label || "Windsurf", label: "", pct, color: quota.barColor(pct) });
+    }
+  }
+  return badges;
+}
+
+function pushBadges() {
+  sendToRenderer("quota-badges", buildBadges());
+}
+
+// ── Hovercard window ──
+
+function createHovercardWindow() {
+  if (hovercardWin && !hovercardWin.isDestroyed()) return;
+
+  hovercardWin = new BrowserWindow({
+    width: 300,
+    height: 280,
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    resizable: false,
+    skipTaskbar: true,
+    hasShadow: true,
+    show: false,
+    focusable: true,  // Must be true so tabs are clickable
+    webPreferences: {
+      preload: path.join(__dirname, "preload-hovercard.js"),
+    },
+  });
+
+  hovercardWin.setFocusable(true);
+  if (isMac) {
+    hovercardWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: false });
+    hovercardWin.setAlwaysOnTop(true, "floating");
+  } else {
+    hovercardWin.setAlwaysOnTop(true, "pop-up-menu");
+  }
+
+  hovercardWin.loadFile(path.join(__dirname, "hovercard.html"));
+
+  hovercardWin.on("closed", () => { hovercardWin = null; hovercardVisible = false; });
+}
+
+// Check if cursor is over the hovercard window (with padding for grace area)
+function isCursorOverHovercard(cursor) {
+  if (!hovercardWin || hovercardWin.isDestroyed() || !hovercardVisible) return false;
+  const b = hovercardWin.getBounds();
+  const pad = 8; // grace padding so small mouse drifts don't kill it
+  return cursor.x >= b.x - pad && cursor.x <= b.x + b.width + pad
+      && cursor.y >= b.y - pad && cursor.y <= b.y + b.height + pad;
+}
+
+function showHovercard() {
+  if (!win || win.isDestroyed()) return;
+  if (!hovercardWin || hovercardWin.isDestroyed()) createHovercardWindow();
+
+  const { x, y, width, height } = win.getBounds();
+  const hcWidth = 300;
+  const hcHeight = 280;
+
+  // Position to the right of the pet, vertically centered
+  let hcX = x + width + 6;
+  let hcY = y + Math.round(height / 2) - Math.round(hcHeight / 2);
+
+  // Clamp to screen
+  const display = screen.getDisplayNearestPoint({ x: x + width / 2, y: y + height / 2 });
+  const wa = display.workArea;
+  // If no room on right, show on left
+  if (hcX + hcWidth > wa.x + wa.width) {
+    hcX = x - hcWidth - 6;
+  }
+  hcY = Math.max(wa.y, Math.min(hcY, wa.y + wa.height - hcHeight));
+
+  hovercardWin.setBounds({ x: hcX, y: hcY, width: hcWidth, height: hcHeight });
+  hovercardWin.showInactive();
+  hovercardVisible = true;
+  pushHovercardData();
+}
+
+function hideHovercard() {
+  if (hovercardWin && !hovercardWin.isDestroyed()) {
+    hovercardWin.hide();
+  }
+  hovercardVisible = false;
+}
+
+function pushHovercardData() {
+  if (!hovercardWin || hovercardWin.isDestroyed() || !hovercardVisible) return;
+
+  // Build active agents from sessions
+  const activeAgents = [];
+  for (const [id, session] of sessions) {
+    if (session.state === "idle" || session.state === "sleeping") continue;
+    const stateColors = {
+      working: "#44cc44", thinking: "#ffaa00", juggling: "#ff6644",
+      error: "#ff4444", sweeping: "#8888ff", notification: "#44aaff",
+    };
+    activeAgents.push({
+      name: session.cwd ? path.basename(session.cwd) : `Session ${id.slice(0, 6)}`,
+      color: stateColors[session.state] || "#888888",
+      stateText: session.state.charAt(0).toUpperCase() + session.state.slice(1),
+      summary: session.cwd || "",
+    });
+  }
+
+  // Build quota HTML for quota tab
+  let quotaHTML = "";
+  const renderService = (name, q) => {
+    if (!q || q.status === "not_logged_in") return `<div class="service-header"><span class="service-name">${name}</span><span class="service-status" style="color:rgba(255,255,255,0.4)">Not logged in</span></div>`;
+    if (q.status === "not_running") return `<div class="service-header"><span class="service-name">${name}</span><span class="service-status" style="color:rgba(255,255,255,0.4)">Not running</span></div>`;
+    if (q.status !== "ok") return `<div class="service-header"><span class="service-name">${name}</span><span class="service-status" style="color:rgba(255,255,255,0.4)">--</span></div>`;
+
+    let html = `<div class="service-header"><span class="service-name">${name}</span>`;
+    if (q.plan) html += `<span class="service-status" style="color:rgba(255,255,255,0.5)">${q.plan}</span>`;
+    html += `</div>`;
+
+    if (q.tiers) {
+      for (const t of q.tiers) {
+        const pct = normPct(t.utilization);
+        const cd = t.resetsAt ? quota.countdown(t.resetsAt) : "";
+        html += `<div class="tier-row">
+          <span class="tier-label">${t.label}</span>
+          <div class="tier-track"><div class="tier-fill" style="width:${pct}%;background:${quota.barColor(pct)}"></div></div>
+          <span class="tier-pct" style="color:${quota.barColor(pct)}">${pct}%</span>
+          <span class="tier-cd">${cd}</span>
+        </div>`;
+      }
+    }
+    if (q.note) html += `<div class="note">${q.note}</div>`;
+    return html;
+  };
+
+  // Antigravity renders differently (model-based)
+  const renderAntigravity = () => {
+    const q = antigravityQuota;
+    if (!q || q.status === "not_running") return `<div class="service-header"><span class="service-name">Windsurf</span><span class="service-status" style="color:rgba(255,255,255,0.4)">Not running</span></div>`;
+    if (q.status !== "ok" || !q.quota) return `<div class="service-header"><span class="service-name">Windsurf</span><span class="service-status" style="color:rgba(255,255,255,0.4)">--</span></div>`;
+    const ag = q.quota;
+    let html = `<div class="service-header"><span class="service-name">Windsurf</span>`;
+    if (ag.plan) html += `<span class="service-status" style="color:rgba(255,255,255,0.5)">${ag.plan}</span>`;
+    html += `</div>`;
+    for (const m of (ag.models || [])) {
+      const pct = Math.round((1 - (m.remaining ?? 1)) * 100);
+      const cd = ag.resetsAt ? quota.countdown(ag.resetsAt) : "";
+      html += `<div class="tier-row">
+        <span class="tier-label" style="width:auto;margin-right:4px">${m.label || "?"}</span>
+        <div class="tier-track"><div class="tier-fill" style="width:${pct}%;background:${quota.barColor(pct)}"></div></div>
+        <span class="tier-pct" style="color:${quota.barColor(pct)}">${pct}%</span>
+        <span class="tier-cd">${cd}</span>
+      </div>`;
+    }
+    return html;
+  };
+
+  quotaHTML = renderService("Claude Code", claudeQuota);
+  quotaHTML += `<div class="spacer"></div>`;
+  quotaHTML += renderService("Codex", codexQuota);
+  quotaHTML += `<div class="spacer"></div>`;
+  quotaHTML += renderAntigravity();
+
+  // Energy = inverse of highest quota utilization across all services
+  let maxPct = 0;
+  if (claudeQuota?.status === "ok" && claudeQuota.tiers) {
+    for (const t of claudeQuota.tiers) maxPct = Math.max(maxPct, normPct(t.utilization));
+  }
+  if (codexQuota?.status === "ok" && codexQuota.tiers) {
+    for (const t of codexQuota.tiers) maxPct = Math.max(maxPct, normPct(t.utilization));
+  }
+  const energy = Math.max(0, 100 - maxPct);
+  const energyColor = quota.barColor(maxPct);
+
+  // Mood based on state
+  const moods = {
+    idle: "😊 Relaxed", thinking: "🤔 Thinking", working: "⌨️ Working",
+    juggling: "🤹 Juggling", sleeping: "😴 Sleeping", dozing: "😪 Dozing",
+    yawning: "🥱 Yawning", error: "😿 Error", sweeping: "🧹 Cleaning up",
+    notification: "📬 Notification", attention: "✨ Happy", carrying: "📦 Carrying",
+  };
+  const mood = moods[currentState] || `😊 ${currentState}`;
+
+  hovercardWin.webContents.send("hovercard-update", {
+    mood,
+    energy,
+    energyColor,
+    completed: sessions.size,
+    activeAgents,
+    quotaHTML,
+  });
+}
+
+// ── Hovercard hover gating (called from mainTick) ──
+// isOverPet: mouse is in the pet hit area
+// cursor: { x, y } screen coordinates, used to check hovercard bounds too
+function handleHovercardHover(isOverPet, cursor) {
+  // No hovercard during mini mode, drag, or DND
+  if (miniMode || dragLocked || doNotDisturb) {
+    if (hovercardVisible) hideHovercard();
+    if (hovercardShowTimer) { clearTimeout(hovercardShowTimer); hovercardShowTimer = null; }
+    return;
+  }
+
+  const overCard = isCursorOverHovercard(cursor);
+  const shouldShow = isOverPet || overCard;
+
+  if (shouldShow) {
+    // Mouse is over pet or hovercard — cancel any pending hide, start show if needed
+    if (hovercardHideTimer) { clearTimeout(hovercardHideTimer); hovercardHideTimer = null; }
+    if (!hovercardVisible && !hovercardShowTimer && isOverPet) {
+      hovercardShowTimer = setTimeout(() => {
+        hovercardShowTimer = null;
+        showHovercard();
+      }, HOVERCARD_SHOW_DELAY);
+    }
+  } else {
+    // Mouse left both pet and hovercard — start hide timer
+    if (hovercardShowTimer) { clearTimeout(hovercardShowTimer); hovercardShowTimer = null; }
+    if (hovercardVisible && !hovercardHideTimer) {
+      hovercardHideTimer = setTimeout(() => {
+        hovercardHideTimer = null;
+        hideHovercard();
+      }, HOVERCARD_HIDE_DELAY);
+    }
+  }
+}
+
 function createWindow() {
   const prefs = loadPrefs();
   if (prefs && SIZES[prefs.size]) currentSize = prefs.size;
@@ -2248,6 +2556,17 @@ function createWindow() {
   ipcMain.on("show-session-menu", () => {
     popupMenuAt(Menu.buildFromTemplate(buildSessionSubmenu()));
   });
+
+  // ── Hovercard IPC ──
+  ipcMain.on("hovercard-resize", (_, height) => {
+    if (hovercardWin && !hovercardWin.isDestroyed()) {
+      const bounds = hovercardWin.getBounds();
+      hovercardWin.setBounds({ x: bounds.x, y: bounds.y, width: 300, height: Math.max(60, height + 28) });
+    }
+  });
+
+  // ── Start quota polling ──
+  startQuotaPolling();
 
   ipcMain.on("permission-decide", (_, behavior) => {
     const dbg = path.join(app.getPath("userData"), "permission-debug.log");
@@ -2731,6 +3050,10 @@ if (!gotTheLock) {
     stopStaleCleanup();
     stopTopmostWatchdog();
     killFocusHelper();
+    stopQuotaPolling();
+    if (hovercardShowTimer) clearTimeout(hovercardShowTimer);
+    if (hovercardHideTimer) clearTimeout(hovercardHideTimer);
+    if (hovercardWin && !hovercardWin.isDestroyed()) hovercardWin.destroy();
     // Clean up pending permission request — send explicit deny so Claude Code doesn't hang
     if (pendingPermission) {
       resolvePermission("deny", "Clawd is quitting");
